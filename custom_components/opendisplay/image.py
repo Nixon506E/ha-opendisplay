@@ -1,6 +1,6 @@
 """Image entity for OpenDisplay devices."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.image import ImageEntity
@@ -33,7 +33,7 @@ def _to_iso(epoch: float | None) -> str | None:
     """Convert an epoch timestamp to an ISO string, or None."""
     if epoch is None:
         return None
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
 
 
 class OpenDisplayImageEntity(ImageEntity):
@@ -43,7 +43,9 @@ class OpenDisplayImageEntity(ImageEntity):
     _attr_translation_key = "content"
     _attr_content_type = "image/jpeg"
 
-    def __init__(self, hass: HomeAssistant, entry: OpenDisplayConfigEntry) -> None:
+    def __init__(
+        self, hass: HomeAssistant, entry: OpenDisplayConfigEntry
+    ) -> None:
         """Initialize the image entity."""
         super().__init__(hass)
         coordinator = entry.runtime_data.coordinator
@@ -64,7 +66,7 @@ class OpenDisplayImageEntity(ImageEntity):
         self._last_error: str | None = stored.last_error if stored else None
         if stored and stored.image_last_updated is not None:
             self._attr_image_last_updated = datetime.fromtimestamp(
-                stored.image_last_updated, tz=timezone.utc
+                stored.image_last_updated, tz=UTC
             )
         self._auth_paused: bool = False
 
@@ -132,7 +134,7 @@ class OpenDisplayImageEntity(ImageEntity):
             self._image_bytes,
             image_last_updated=last_updated.timestamp()
             if last_updated is not None
-            else datetime.now(tz=timezone.utc).timestamp(),
+            else datetime.now(tz=UTC).timestamp(),
             pending=self._pending,
             queued_at=self._queued_at,
             expires_at=self._expires_at,
