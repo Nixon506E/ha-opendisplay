@@ -66,6 +66,7 @@ class OpenDisplayImageEntity(ImageEntity):
             self._attr_image_last_updated = datetime.fromtimestamp(
                 stored.image_last_updated, tz=timezone.utc
             )
+        self._auth_paused: bool = False
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -74,6 +75,9 @@ class OpenDisplayImageEntity(ImageEntity):
             "pending": self._pending,
             "queued_at": _to_iso(self._queued_at),
             "last_error": self._last_error,
+            # Authoritative: an expiring slot can overwrite last_error with
+            # "expired" while delivery is still blocked on authentication.
+            "auth_paused": self._auth_paused,
         }
 
     async def async_image(self) -> bytes | None:
@@ -115,6 +119,7 @@ class OpenDisplayImageEntity(ImageEntity):
         self._attempts = snapshot.attempts
         self._last_error = snapshot.last_error
         self._store_content()
+        self._auth_paused = snapshot.auth_paused
         self.async_write_ha_state()
 
     @callback
