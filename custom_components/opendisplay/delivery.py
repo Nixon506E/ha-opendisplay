@@ -97,6 +97,7 @@ class PendingUpload:
     queued_at: float
     expires_at: float
     attempts: int = 0
+    paused: bool = False
     cancel_deadline: CALLBACK_TYPE | None = None
 
 
