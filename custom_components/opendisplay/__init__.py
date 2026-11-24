@@ -41,6 +41,7 @@ from .delivery import DeliveryManager
 from .services import async_setup_services
 from .sleep import SleepProfile
 from .storage import OpenDisplayContentStore
+from .transport import last_mdns_sighting
 
 if TYPE_CHECKING:
     from opendisplay.models import FirmwareVersion
@@ -343,6 +344,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenDisplayConfigEntry) 
         ble_lock=async_get_ble_lock(address),
         config_resync_pending=from_cache,
         content_store=content_store,
+        mdns_last_seen=last_mdns_sighting(hass, address),
     )
 
     # Persist a fresh interrogation so the next dark startup can set up from
