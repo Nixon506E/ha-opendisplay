@@ -48,6 +48,7 @@ from .keystore import EntryKeyStore
 from .repairs import async_update_needs_migration_issue
 from .services import async_setup_services
 from .sleep import SleepProfile
+from .storage import OpenDisplayContentStore
 from .transport import last_mdns_sighting
 
 if TYPE_CHECKING:
@@ -97,6 +98,8 @@ class OpenDisplayRuntimeData:
     # Set when the entry was set up from cache without connecting; the delivery
     # manager re-reads firmware/config at the next wake and refreshes the cache.
     config_resync_pending: bool = False
+    # Persists the displayed content preview and one latest-wins queued upload.
+    content_store: OpenDisplayContentStore | None = None
     # Owns queued work delivered at the next wake (set in async_setup_entry).
     delivery: DeliveryManager | None = None
     # Monotonic timestamp of the last mDNS sighting (fed by the zeroconf config
@@ -381,6 +384,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenDisplayConfigEntry) 
         configuration_url=landing_url,
     )
 
+    content_store = OpenDisplayContentStore(hass, entry.entry_id)
+    await content_store.async_load()
+
     entry.runtime_data = OpenDisplayRuntimeData(
         coordinator=coordinator,
         firmware=fw,
@@ -389,6 +395,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenDisplayConfigEntry) 
         sleep_profile=profile,
         ble_lock=async_get_ble_lock(address),
         config_resync_pending=from_cache,
+        content_store=content_store,
         mdns_last_seen=last_mdns_sighting(hass, address),
         board=board,
         firmware_update_offered=firmware_update_offered,
@@ -418,6 +425,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenDisplayConfigEntry) 
 
     manager = DeliveryManager(hass, entry)
     entry.runtime_data.delivery = manager
+    manager.restore_pending_upload(content_store.pending_upload)
 
     await hass.config_entries.async_forward_entry_setups(
         entry, _get_platforms(entry.runtime_data)

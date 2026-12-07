@@ -14,7 +14,8 @@ Design (see docs/DEEP_SLEEP_IMPLEMENTATION_PLAN_2026-07-06.md, D4):
   pending work drains over a single session in priority order (upload first).
 * Transport-agnostic trigger — `notify_device_seen(source)` is the entry point;
   today the BLE coordinator calls it, a future WiFi presence tracker could too.
-* Memory-only in v1 — a HA restart drops a pending upload (documented).
+* Persistent queued upload — a HA restart reloads the latest queued image and
+  keeps waiting for the next wake, respecting the original expiry timestamp.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ from .const import (
     SIGNAL_IMAGE_UPDATED,
     SIGNAL_PENDING_STATE,
 )
+from .storage import StoredPendingUpload
 from .transport import async_run_with_fallback
 
 if TYPE_CHECKING:
@@ -91,6 +93,7 @@ class PendingUpload:
     queued_at: float
     expires_at: float
     attempts: int = 0
+    paused: bool = False
     cancel_deadline: CALLBACK_TYPE | None = None
 
 
@@ -131,7 +134,10 @@ class DeliveryManager:
 
         self._pending_upload: PendingUpload | None = None
         self._pending_config_resync: bool = False
-        self._last_error: str | None = None
+        content_store = getattr(runtime, "content_store", None)
+        self._last_error: str | None = (
+            content_store.content.last_error if content_store is not None else None
+        )
         # Terminal state for authentication failures. The device rejects every
         # further attempt identically, and delivery is advertisement-driven with
         # no throttle, so without this a pending config resync would reconnect
@@ -215,6 +221,7 @@ class DeliveryManager:
         )
         self._schedule_expiry(slot)
         self._pending_upload = slot
+        self._store_pending_upload(slot)
         # Queuing new content must not make a paused manager look healthy, and
         # must not resume connection attempts: the pause is automation-proof by
         # design (a frame-changing automation would otherwise re-arm the storm
@@ -230,6 +237,29 @@ class DeliveryManager:
         )
         self._notify_state()
         return DeliveryReceipt(status="queued", expires_at=expires_at)
+
+    @callback
+    def restore_pending_upload(self, upload: StoredPendingUpload | None) -> None:
+        """Restore a persisted queued upload, if it has not expired."""
+        if upload is None:
+            return
+        if upload.expires_at <= time.time():
+            self._last_error = "expired"
+            self._persist_pending_snapshot()
+            return
+        self._pending_upload = PendingUpload(
+            prepared=upload.prepared,
+            refresh_mode=upload.refresh_mode,
+            partial_state=upload.partial_state,
+            preview_jpeg=upload.preview_jpeg,
+            device_id=upload.device_id,
+            queued_at=upload.queued_at,
+            expires_at=upload.expires_at,
+            attempts=upload.attempts,
+            paused=upload.paused,
+        )
+        self._schedule_expiry(self._pending_upload)
+        self._notify_state()
 
     @callback
     def request_config_resync(self) -> None:
@@ -310,7 +340,12 @@ class DeliveryManager:
             # start another identical, doomed session (issue #91), so the pause is
             # manager-wide.
             _LOGGER.warning("%s: delivery auth failed; starting reauth", self._address)
+            if self._pending_upload is not None:
+                self._pending_upload.paused = True
+                self._store_pending_upload(self._pending_upload)
+            self._persist_pending_snapshot()
             self._pause_for_auth(start_reauth=True)
+
         except OpenDisplayError as err:
             _LOGGER.warning("%s: delivery failed: %s", self._address, err)
             self._register_attempt_failure(str(err))
@@ -367,12 +402,17 @@ class DeliveryManager:
         )
         if upload.cancel_deadline:
             upload.cancel_deadline()
-        self._pending_upload = None
+        delivered_current = self._pending_upload is upload
+        if delivered_current:
+            self._pending_upload = None
         self._last_error = None
-        # Bump the image entity's timestamp to when the frame actually landed.
-        async_dispatcher_send(
-            self._hass, f"{SIGNAL_IMAGE_UPDATED}_{self._address}", upload.preview_jpeg
-        )
+        if delivered_current:
+            self._clear_pending_upload()
+            async_dispatcher_send(
+                self._hass,
+                f"{SIGNAL_IMAGE_UPDATED}_{self._address}",
+                upload.preview_jpeg,
+            )
         self._fire_content_event(EVENT_CONTENT_DELIVERED, upload)
         self._notify_state()
         _LOGGER.info("%s: queued content delivered", self._address)
@@ -424,7 +464,7 @@ class DeliveryManager:
                 self._expire_upload(slot)
 
         slot.cancel_deadline = async_call_later(
-            self._hass, self._profile.queue_timeout_s, _expired
+            self._hass, max(0.0, slot.expires_at - time.time()), _expired
         )
 
     @callback
@@ -432,6 +472,7 @@ class DeliveryManager:
         """Drop an expired queued upload and fire the expired event."""
         self._pending_upload = None
         self._last_error = "expired"
+        self._clear_pending_upload(last_error="expired")
         _LOGGER.warning(
             "%s: queued content expired after %s h without a wake",
             self._address,
@@ -454,6 +495,7 @@ class DeliveryManager:
             slot.cancel_deadline = None
         self._pending_upload = None
         self._last_error = "failed"
+        self._clear_pending_upload(last_error="failed")
         _LOGGER.error(
             "%s: giving up queued content after %s failed delivery attempts (%s)",
             self._address,
@@ -493,7 +535,9 @@ class DeliveryManager:
             if upload.attempts >= MAX_DELIVERY_ATTEMPTS:
                 self._give_up_upload(upload, reason)
                 return
+            self._store_pending_upload(upload)
         self._last_error = reason
+        self._persist_pending_snapshot()
         _LOGGER.debug(
             "%s: delivery attempt %s/%s failed (%s); will retry next wake",
             self._address,
@@ -502,6 +546,47 @@ class DeliveryManager:
             reason,
         )
         self._notify_state()
+
+    @callback
+    def _store_pending_upload(self, slot: PendingUpload) -> None:
+        """Persist the current queued upload slot."""
+        store = getattr(self._entry.runtime_data, "content_store", None)
+        if store is None:
+            return
+        store.store_pending_upload(
+            StoredPendingUpload(
+                prepared=slot.prepared,
+                refresh_mode=slot.refresh_mode,
+                partial_state=slot.partial_state,
+                preview_jpeg=slot.preview_jpeg,
+                device_id=slot.device_id,
+                queued_at=slot.queued_at,
+                expires_at=slot.expires_at,
+                attempts=slot.attempts,
+                paused=slot.paused,
+            )
+        )
+
+    @callback
+    def _clear_pending_upload(self, *, last_error: str | None = None) -> None:
+        """Clear the persisted queued upload slot."""
+        store = getattr(self._entry.runtime_data, "content_store", None)
+        if store is not None:
+            store.clear_pending_upload(last_error=last_error)
+
+    @callback
+    def _persist_pending_snapshot(self) -> None:
+        """Persist queue attributes for entity restore."""
+        store = getattr(self._entry.runtime_data, "content_store", None)
+        if store is not None:
+            state = self.state
+            store.update_pending_snapshot(
+                pending=state.pending,
+                queued_at=state.queued_at,
+                expires_at=state.expires_at,
+                attempts=state.attempts,
+                last_error=state.last_error,
+            )
 
     def _resolve_key(self) -> bytes | None | object:
         """Return the encryption key bytes, None, or a sentinel on bad format."""

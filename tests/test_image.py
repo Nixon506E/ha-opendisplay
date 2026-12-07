@@ -1,7 +1,8 @@
 """Test the OpenDisplay image platform."""
 
 from collections.abc import Awaitable, Callable
-from unittest.mock import MagicMock
+from opendisplay import PartialState, RefreshMode
+from PIL import Image
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -96,9 +97,15 @@ async def test_queued_frame_is_marked_pending(
     await setup_entry()
 
     mock_config_entry.runtime_data.delivery.submit_upload(
-        prepared=(b"frame", None, MagicMock()),
-        refresh_mode=MagicMock(),
-        partial_state=MagicMock(),
+        prepared=(b"frame", None, Image.new("RGB", (1, 1))),
+        refresh_mode=RefreshMode.FULL,
+        partial_state=PartialState(
+            etag=123,
+            last_image=b"\x00\x01\x02\x03",
+            width=2,
+            height=2,
+            bytes_per_pixel=1,
+        ),
         preview_jpeg=JPEG,
         device_id=None,
     )

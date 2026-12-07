@@ -20,9 +20,11 @@ from opendisplay import (
     AuthenticationFailedError,
     AuthenticationRequiredError,
     BLEConnectionError,
+    PartialState,
     RefreshMode,
     Sec2KeyRequiredError,
 )
+from PIL import Image
 import pytest
 from pytest_homeassistant.common import (
     MockConfigEntry,
@@ -40,6 +42,7 @@ from custom_components.opendisplay.const import (
     EVENT_CONTENT_EXPIRED,
 )
 from custom_components.opendisplay.delivery import DeliveryManager
+from custom_components.opendisplay.storage import StoredPendingUpload
 
 from . import (
     TEST_ADDRESS as ADDRESS,
@@ -85,9 +88,15 @@ async def manager(
 def _submit(mgr: DeliveryManager, device_id: str = "dev1", **overrides):
     """Queue an image the way the upload service does."""
     kwargs = {
-        "prepared": (b"img", None, object()),
+        "prepared": (b"img", None, Image.new("RGB", (1, 1))),
         "refresh_mode": RefreshMode.FULL,
-        "partial_state": MagicMock(),
+        "partial_state": PartialState(
+            etag=123,
+            last_image=b"\x00\x01\x02\x03",
+            width=2,
+            height=2,
+            bytes_per_pixel=1,
+        ),
         "preview_jpeg": b"jpeg",
         "device_id": device_id,
     }
@@ -629,3 +638,36 @@ async def test_drain_waits_for_a_preheld_registry_lock(
         and record.levelno == logging.WARNING
     ]
     assert len(contention) == 1
+
+
+async def test_restore_pending_upload_rearms_existing_expiry(
+        manager: DeliveryManager,
+    ) -> None:
+        expires_at = 1234.0
+        upload = StoredPendingUpload(
+            prepared=(b"img", None, MagicMock()),
+            refresh_mode=RefreshMode.FAST,
+            partial_state=PartialState(),
+            preview_jpeg=b"jpeg",
+            device_id="dev1",
+            queued_at=1000.0,
+            expires_at=expires_at,
+            attempts=2,
+        )
+
+        with (
+            patch.object(delivery_mod.time, "time", return_value=1200.0),
+            patch.object(
+                delivery_mod, "async_call_later", return_value=MagicMock()
+            ) as later,
+            patch.object(delivery_mod, "async_dispatcher_send") as dispatch,
+        ):
+            manager.restore_pending_upload(upload)
+
+        assert manager.state.pending is True
+        assert manager.state.queued_at == 1000.0
+        assert manager.state.expires_at == expires_at
+        assert manager.state.attempts == 2
+        later.assert_called_once()
+        assert later.call_args.args[1] == 34.0
+        dispatch.assert_called_once()
