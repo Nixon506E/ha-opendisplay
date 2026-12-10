@@ -21,6 +21,7 @@ from opendisplay import (
     AuthenticationRequiredError,
     BLEConnectionError,
     PartialState,
+    DriveModeImage,
     RefreshMode,
     Sec2KeyRequiredError,
 )
@@ -49,6 +50,7 @@ from . import (
     connection_fails,
     connects_to,
     connects_via,
+    make_drive_mode_device_config,
     make_sleepy_device_config,
     make_v1_service_info,
 )
@@ -640,6 +642,9 @@ async def test_drain_waits_for_a_preheld_registry_lock(
     assert len(contention) == 1
 
 
+# --- restored queue ----------------------------------------------
+
+
 async def test_restore_pending_upload_rearms_existing_expiry(
         manager: DeliveryManager,
     ) -> None:
@@ -671,3 +676,54 @@ async def test_restore_pending_upload_rearms_existing_expiry(
         later.assert_called_once()
         assert later.call_args.args[1] == 34.0
         dispatch.assert_called_once()
+
+
+# --- drive modes -------------------------------------------------------------
+
+
+def _drive_frame(mode_name: str = "colour16") -> DriveModeImage:
+    """Return a frame encoded for one of make_drive_mode_device_config()'s modes."""
+    config = make_drive_mode_device_config()
+    mode = next(m for m in config.display_modes if m.name == mode_name)
+    return DriveModeImage(mode=mode, frames=b"\x00" * 8, processed=MagicMock())
+
+
+async def test_a_queued_drive_mode_frame_is_sent_in_its_mode(
+    hass: HomeAssistant, manager: DeliveryManager
+) -> None:
+    """On the wake, a drive-mode frame goes through display.show_prepared."""
+    delivered = async_capture_events(hass, EVENT_CONTENT_DELIVERED)
+    device = _uploading_device()
+    device.display.show_prepared = AsyncMock(return_value=25)
+    sentinel_state = MagicMock()
+    frame = _drive_frame()
+    with connects_to(device):
+        _submit(manager, prepared=frame, partial_state=sentinel_state)
+        await manager._deliver()
+    await hass.async_block_till_done()
+
+    device.display.show_prepared.assert_awaited_once()
+    assert device.display.show_prepared.await_args.args[0] is frame
+    assert device.display.show_prepared.await_args.kwargs["state"] is sentinel_state
+    device.upload_prepared_image.assert_not_awaited()
+    assert manager.state.pending is False
+    assert len(delivered) == 1
+
+
+async def test_a_queued_frame_for_a_redefined_mode_is_dropped(
+    hass: HomeAssistant, manager: DeliveryManager
+) -> None:
+    """A frame the tag's config can no longer take is given up, not retried every wake."""
+    expired = async_capture_events(hass, EVENT_CONTENT_EXPIRED)
+    device = _uploading_device()
+    device.display.show_prepared = AsyncMock(
+        side_effect=ValueError("prepare them again")
+    )
+    with connects_to(device):
+        _submit(manager, prepared=_drive_frame())
+        await manager._deliver()
+    await hass.async_block_till_done()
+
+    assert manager.state.pending is False
+    assert manager.state.last_error == "failed"
+    assert len(expired) == 1
